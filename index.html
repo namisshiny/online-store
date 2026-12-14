@@ -4606,6 +4606,56 @@
           if (res.data.defaultRecipients) state.defaultRecipients = res.data.defaultRecipients;
 
           
+          window.ensure711StoresLoaded = function(forceRefresh) {
+            if (!forceRefresh && Array.isArray(state.all711Stores) && state.all711Stores.length >= 1000) {
+              return Promise.resolve(state.all711Stores);
+            }
+            if (state.loading711Promise) {
+              return state.loading711Promise;
+            }
+
+            safeRemoveStorage('YZX_711_CATALOG_LOCAL_V1');
+            const CACHE_DATA_KEY = 'YZX_711_CATALOG_LOCAL_V2';
+            const CACHE_TIME_KEY = 'YZX_711_CATALOG_TIME_V2';
+            const TTL_MS = 24 * 60 * 60 * 1000;
+
+            if (!forceRefresh) {
+              try {
+                const cachedStr = safeGetStorage(CACHE_DATA_KEY);
+                const cachedAt = Number(safeGetStorage(CACHE_TIME_KEY) || 0);
+                if (cachedStr) {
+                  const parsed = JSON.parse(cachedStr);
+                  if (Array.isArray(parsed) && parsed.length >= 1000) {
+                    state.all711Stores = parsed;
+                    if (cachedAt > 0 && (Date.now() - cachedAt) < TTL_MS) {
+                      return Promise.resolve(parsed);
+                    }
+                  }
+                }
+              } catch (e) {}
+            }
+
+            state.loading711Promise = callBackend('getAll711Stores', {})
+              .then(function(storeRes) {
+                state.loading711Promise = null;
+                if (storeRes && storeRes.status === 'success' && storeRes.data && Array.isArray(storeRes.data.stores)) {
+                  state.all711Stores = storeRes.data.stores;
+                  safeSetStorage(CACHE_DATA_KEY, JSON.stringify(storeRes.data.stores));
+                  safeSetStorage(CACHE_TIME_KEY, String(Date.now()));
+                }
+                return state.all711Stores || [];
+              })
+              .catch(function() {
+                state.loading711Promise = null;
+                return state.all711Stores || [];
+              });
+
+            return state.loading711Promise;
+          };
+
+          window.ensure711StoresLoaded(false);
+
+          
           function isDisMemberActive(m) {
             if (!m || !isDistributorMember(m)) return false;
             if (!m.disExpireDate) return true; 
@@ -5488,28 +5538,33 @@
         
         
         
-        state.all711Stores = [];
+        if (!Array.isArray(state.all711Stores)) {
+          state.all711Stores = [];
+        }
         let isComposing711 = false; 
 
         
-        async function init711LocalStores() {
-          const cached = safeGetStorage('YZX_711_CATALOG_LOCAL_V1');
-          if (cached) {
-            try {
-              state.all711Stores = JSON.parse(cached);
-              return;
-            } catch (e) {}
-          }
+        function normalizeTwStoreText(rawStr) {
+          return String(rawStr || '')
+            .toLowerCase()
+            .replace(/臺/g, '台')
+            .replace(/[\s\u3000\-－_]+/g, '');
+        }
 
-          try {
-            const res = await callBackend('getAll711Stores', {});
-            if (res && res.status === 'success' && res.data && Array.isArray(res.data.stores)) {
-              state.all711Stores = res.data.stores; 
-              safeSetStorage('YZX_711_CATALOG_LOCAL_V1', JSON.stringify(res.data.stores));
-            }
-          } catch (err) {
-            console.warn('載入 7-11 門市清單失敗:', err);
+        function escapeStoreHtml(rawStr) {
+          return String(rawStr || '')
+            .replace(/&/g, '&')
+            .replace(/</g, '<')
+            .replace(/>/g, '>')
+            .replace(/"/g, '"');
+        }
+
+        
+        function init711LocalStores() {
+          if (typeof window.ensure711StoresLoaded === 'function') {
+            return window.ensure711StoresLoaded(false);
           }
+          return Promise.resolve(state.all711Stores || []);
         }
 
         
@@ -5525,52 +5580,135 @@
 
           
           if (!state.all711Stores || state.all711Stores.length === 0) {
-            addrDropdown.innerHTML = '<div class="p-3 text-xs text-[#1D4ED8] text-center flex items-center justify-center space-x-1.5"><span class="w-1.5 h-1.5 bg-[#1D4ED8] rounded-full animate-ping"></span><span>正在準備全台 7-11 門市資料，請稍候...</span></div>';
+            addrDropdown.innerHTML = '<div class="p-3 text-xs text-[#1D4ED8] text-center flex items-center justify-center space-x-1.5"><span class="w-1.5 h-1.5 bg-[#1D4ED8] rounded-full animate-ping"></span><span>正在同步全台 7-11 門市清冊，請稍候...</span></div>';
             addrDropdown.classList.remove('hidden');
-            init711LocalStores().then(() => filter711StoresLocally(query));
+            init711LocalStores().then(function() {
+              if (state.currentDeliveryMode === '711' && Array.isArray(state.all711Stores) && state.all711Stores.length > 0) {
+                filter711StoresLocally(addrInput.value);
+              }
+            });
             return;
           }
 
-          const normQuery = query.toLowerCase().replace(/臺/g, '台');
-          const tokens = normQuery.split(/\s+/).filter(Boolean);
-
-          const matchedList = [];
-          for (let i = 0; i < state.all711Stores.length; i++) {
-            const item = state.all711Stores[i];
-            const city = item[0] || '';
-            const district = item[1] || '';
-            const address = item[2] || '';
-            const storeName = item[3] || '';
-            const fullText = (city + district + address + storeName).toLowerCase().replace(/臺/g, '台');
-
-            const isMatched = tokens.every(function(t) { return fullText.indexOf(t) !== -1; });
-            if (isMatched) {
-              matchedList.push({ city: city, district: district, address: address, storeName: storeName });
-              if (matchedList.length >= 30) break; 
-            }
+          const compactQuery = normalizeTwStoreText(query);
+          const tokens = query.split(/[\s\u3000]+/).map(normalizeTwStoreText).filter(Boolean);
+          if (tokens.length === 0) {
+            addrDropdown.classList.add('hidden');
+            return;
           }
 
-          if (matchedList.length === 0) {
-            addrDropdown.innerHTML = '<div class="p-3 text-xs text-[#6B7280] text-center">查無符合「' + query + '」的門市，請嘗試輸入路名、門市名或行政區（如：板橋、三民、七賢）</div>';
+          
+          const scoredList = [];
+          for (let i = 0; i < state.all711Stores.length; i++) {
+            const item = state.all711Stores[i];
+            const city = String(item[0] || '').trim();
+            const district = String(item[1] || '').trim();
+            const address = String(item[2] || '').trim();
+            const storeName = String(item[3] || '').trim();
+
+            const nCity = normalizeTwStoreText(city);
+            const nDist = normalizeTwStoreText(district);
+            const nAddr = normalizeTwStoreText(address);
+            const nStore = normalizeTwStoreText(storeName);
+            const cleanStoreRaw = storeName.replace(/^7-?ELEVEN\s*/i, '').trim();
+            const nCleanStore = normalizeTwStoreText(cleanStoreRaw);
+            const nCleanStoreBase = nCleanStore.replace(/門市$/, '');
+            const nCityDist = nCity + nDist;
+            const nFull = nCityDist + nAddr + nStore;
+
+            
+            let allMatched = true;
+            for (let t = 0; t < tokens.length; t++) {
+              if (nFull.indexOf(tokens[t]) === -1) {
+                allMatched = false;
+                break;
+              }
+            }
+            if (!allMatched) continue;
+
+            
+            let score = 0;
+
+            
+            if (nCleanStore === compactQuery || nCleanStoreBase === compactQuery || nStore === compactQuery) {
+              score += 2000;
+            } else if (nAddr === compactQuery || nCityDist === compactQuery) {
+              score += 1800;
+            }
+
+            
+            if (nCleanStore.indexOf(compactQuery) === 0 || nStore.indexOf(compactQuery) === 0) {
+              score += 1200;
+            } else if (nAddr.indexOf(compactQuery) === 0 || nCityDist.indexOf(compactQuery) === 0) {
+              score += 1000;
+            }
+
+            
+            if (nCleanStore.indexOf(compactQuery) !== -1) {
+              score += 850 + Math.round((compactQuery.length / Math.max(compactQuery.length, nCleanStore.length)) * 400);
+            } else if (nDist.indexOf(compactQuery) !== -1) {
+              score += 750 + Math.round((compactQuery.length / Math.max(compactQuery.length, nDist.length)) * 350);
+            } else if (nCityDist.indexOf(compactQuery) !== -1) {
+              score += 680 + Math.round((compactQuery.length / Math.max(compactQuery.length, nCityDist.length)) * 350);
+            } else if (nAddr.indexOf(compactQuery) !== -1) {
+              score += 600 + Math.round((compactQuery.length / Math.max(compactQuery.length, nAddr.length)) * 300);
+            }
+
+            
+            for (let t = 0; t < tokens.length; t++) {
+              const tk = tokens[t];
+              if (nCleanStore.indexOf(tk) !== -1) score += 180;
+              if (nDist.indexOf(tk) !== -1) score += 140;
+              if (nAddr.indexOf(tk) !== -1) score += 100;
+              if (nCity.indexOf(tk) !== -1) score += 60;
+            }
+
+            scoredList.push({
+              city: city,
+              district: district,
+              address: address,
+              storeName: storeName,
+              score: score,
+              rowIndex: i
+            });
+          }
+
+          if (scoredList.length === 0) {
+            addrDropdown.innerHTML = '<div class="p-3 text-xs text-[#6B7280] text-center break-words">查無符合「' + escapeStoreHtml(query) + '」的門市，請輸入縣市、行政區、路名或門市名稱</div>';
           } else {
-            addrDropdown.innerHTML = matchedList.map(function(st, idx) {
-              return '<div data-store-pick-idx="' + idx + '" class="p-2.5 hover:bg-[#EFF6FF] cursor-pointer transition-colors text-left">' +
-                '<div class="flex items-center justify-between">' +
-                  '<span class="text-xs font-semibold text-[#1D4ED8]">' + st.storeName + '</span>' +
-                  '<span class="text-[10px] px-1.5 py-0.5 bg-[#EDF2F7] text-[#4A5568] rounded-sm">' + st.city + st.district + '</span>' +
+            
+            scoredList.sort(function(a, b) {
+              if (b.score !== a.score) return b.score - a.score;
+              return a.rowIndex - b.rowIndex;
+            });
+
+            const displayList = scoredList.slice(0, 80);
+            const headerBarHtml =
+              '<div class="sticky top-0 z-10 px-3 py-1.5 bg-[#F8FAFC] border-b border-[#E2E8F0] text-[11px] text-[#475569] flex items-center justify-between">' +
+                '<span>共符合 ' + scoredList.length + ' 筆門市（依完整匹配度排序）</span>' +
+                (scoredList.length > 80 ? '<span>顯示前 80 筆</span>' : '') +
+              '</div>';
+
+            const rowsHtml = displayList.map(function(st, idx) {
+              return '<div data-store-pick-idx="' + idx + '" class="p-3 hover:bg-[#EFF6FF] cursor-pointer transition-colors text-left space-y-1">' +
+                '<div class="flex items-center justify-between gap-2">' +
+                  '<span class="text-xs font-semibold text-[#1D4ED8] break-words">' + escapeStoreHtml(st.storeName) + '</span>' +
+                  '<span class="text-[10px] px-1.5 py-0.5 bg-[#EDF2F7] text-[#4A5568] rounded-sm shrink-0">' + escapeStoreHtml(st.city + st.district) + '</span>' +
                 '</div>' +
-                '<div class="text-[11px] text-[#4B5563] mt-0.5">' + st.address + '</div>' +
+                '<div class="text-[11px] text-[#4B5563] leading-relaxed break-words">' + escapeStoreHtml(st.address) + '</div>' +
               '</div>';
             }).join('');
+
+            addrDropdown.innerHTML = headerBarHtml + rowsHtml;
 
             
             addrDropdown.querySelectorAll('[data-store-pick-idx]').forEach(function(itemEl) {
               itemEl.addEventListener('click', function(ev) {
                 ev.stopPropagation();
-                const chosen = matchedList[Number(itemEl.getAttribute('data-store-pick-idx'))];
+                const chosen = displayList[Number(itemEl.getAttribute('data-store-pick-idx'))];
                 addrInput.value = chosen.storeName + '（' + chosen.address + '）';
                 addrDropdown.classList.add('hidden');
-                showToast('✓ 已選擇門市：' + chosen.storeName, 'success');
+                showToast('已選擇門市：' + chosen.storeName, 'success');
               });
             });
           }
